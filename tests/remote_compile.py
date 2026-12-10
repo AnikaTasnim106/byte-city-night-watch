@@ -1,11 +1,12 @@
-"""Compile the test cases on the deployed server: python tests/remote_compile.py <base_url> <token>"""
+"""Compile the test cases on the deployed server: python tests/remote_compile.py <base_url> <token> [cases.json]"""
 import json, os, sys, time
 import httpx
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import compiler  # noqa: E402
 
 base, token = sys.argv[1], sys.argv[2]
-cases = json.load(open(os.path.join(os.path.dirname(__file__), "compile_cases.json"), encoding="utf-8"))
+cases_file = sys.argv[3] if len(sys.argv) > 3 else os.path.join(os.path.dirname(__file__), "compile_cases.json")
+cases = json.load(open(cases_file, encoding="utf-8"))
 ok = 0
 for i in range(0, len(cases), 4):
     chunk = cases[i:i + 4]
