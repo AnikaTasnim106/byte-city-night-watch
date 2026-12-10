@@ -101,13 +101,21 @@ def quoted_strings(text):
     return [a + b for a, b in QUOTE_RE.findall(text)]
 
 
+DEC_WORDS = (("approve", "APPROVE"), ("hold", "HOLD"), ("decline", "DECLINE"))
+# "hold" is also an ordinary verb in conditions ("when all of these hold:", "both hold"): never a decision there
+NOT_DECISION_HOLD = re.compile(r"\b(?:these|those|they|both|conditions?|things|all|which|that)\s+(?:all\s+)?hold\b"
+                               r"|\bhold\s+(?:true|at the same time|together)\b")
+
+
 def parse_outcome(text):
-    """Deterministic outcome reading. Returns dict or None if ambiguous."""
+    """Deterministic outcome reading. Returns dict; a key is left out when the text is ambiguous."""
     t = strip_quotes(text).lower().replace("’", "'")
-    decs = set()
-    for word, dec in (("approve", "APPROVE"), ("hold", "HOLD"), ("decline", "DECLINE")):
-        if re.search(r"\b" + word + r"\b", t):
-            decs.add(dec)
+    # 1) the desk's outcome form: "approve it" / "hold it (for the analysts)" / "decline it"
+    decs = {dec for word, dec in DEC_WORDS if re.search(r"\b" + word + r"\s+(?:it|this|the payment|the transfer)\b", t)}
+    if len(decs) != 1:
+        # 2) any decision word, ignoring "hold" used as a verb in the condition
+        t2 = NOT_DECISION_HOLD.sub(" ", t)
+        decs = {dec for word, dec in DEC_WORDS if re.search(r"\b" + word + r"\b", t2)}
     reasons = [code for phrase, code in REASONS.items() if phrase in t]
     freeze = "freeze the account" in t or "freeze their account" in t or "freeze it" in t
     stop_yes = bool(re.search(r"(don't|do not|dont) check any further rules", t))
