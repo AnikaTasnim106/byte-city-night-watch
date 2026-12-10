@@ -196,6 +196,11 @@ def _incl(s):
     return bool(re.search(r"including this one|this one included|counting this one|including this|this one counts", s))
 
 
+def _fixed(name, W, expected):
+    """A fixed-window feature only when the said window matches; anything else is undefined (missing)."""
+    return name if W in (None, expected) else "undefined.window"
+
+
 def _fact(s):
     W = _window(s)
     inc = _incl(s)
@@ -212,7 +217,7 @@ def _fact(s):
         return "f.mins_since_device_change"
     if "log" in s and ("fail" in s or "unsuccessful" in s):
         if "same device" in s or "this device" in s:
-            return "f.dev_fail_30m"
+            return _fixed("f.dev_fail_30m", W, 30)
         if "since" in s or "ago" in s:
             return "f.mins_since_fail"
         if W == 25:
@@ -220,12 +225,14 @@ def _fact(s):
         return f"f.failed_logins_{W}m" if W in (20, 30, 45, 60) else "undefined.failed_logins"
     if "log" in s and ("success" in s or "logged in" in s) and ("since" in s or "ago" in s):
         return "f.mins_since_login"
+    if ("transfers or logins" in s or "logins or transfers" in s) and ("sum" in s or "total" in s or "amount" in s):
+        return _fixed("f.cust_amt_60m", W, 60)
     if "different devices" in s:
-        return "f.devices_60m"
+        return _fixed("f.devices_60m", W, 60)
     if "different customers" in s or "different people" in s:
-        return "f.dev_people_60m"
+        return _fixed("f.dev_people_60m", W, 60)
     if "device" in s and ("10000" in s or "big" in s):
-        return "f.dev_big_60m"
+        return _fixed("f.dev_big_60m", W, 60)
     if "beneficiary" in s or "saved" in s and "payee" in s:
         return "counterparty.mins_since_beneficiary_add"
     if "different accounts" in s or "different senders" in s or "different sender" in s:
@@ -236,25 +243,27 @@ def _fact(s):
         if W == 60:
             return "f.senders_to_cp_60m" if inc else "f.payers_60m"
     if "different agents" in s or "different mfs agents" in s:
-        return "f.agents_90m"
+        return _fixed("f.agents_90m", W, 90)
     if "confirmed" in s and "fraud" in s:
         return "counterparty.confirmed_fraud"
     if "never paid" in s or "not paid before" in s or "new payee" in s:
         return "counterparty.is_new"
     if "first paid" in s and "days" in s:
         return "counterparty.first_seen_days"
+    if "first paid" in s or "first_seen" in s:
+        return "event.counterparty.first_seen"
     if "memo" in s or "note" in s:
         if "latest" in s or "last" in s or "previous" in s or "earlier" in s:
             return "f.last_out_memo" if "cash-out" in s else "f.last_memo"
         return "event.memo"
     if "card" in s and ("largest" in s or "biggest" in s or "highest" in s):
-        return "f.card_max_120m" if W == 120 else "f.card_max_30m"
+        return "f.card_max_120m" if W == 120 else _fixed("f.card_max_30m", W, 30)
     if "card" in s and ("100" in s and ("or less" in s or "small" in s)):
-        return "f.small_card_10m"
+        return _fixed("f.small_card_10m", W, 10)
     if "card" in s and ("same card" in s or "this card" in s) and W:
         return {5: "f.card_cnt_5m", 10: "f.card_count_10m", 15: "f.card_txn_15m", 30: "f.card_30m"}.get(W, "undefined.card")
     if "cash-out" in s and ("largest" in s or "biggest" in s):
-        return "f.cash_max_45m"
+        return _fixed("f.cash_max_45m", W, 45)
     if "cash-out" in s and W == 10:
         return "f.cashouts_10m"
     if "cash-out" in s and W == 60:
@@ -262,7 +271,7 @@ def _fact(s):
     if "bill payment" in s and W == 20:
         return "f.bills_20m"
     if "transfer" in s and ("largest" in s or "biggest" in s):
-        return "f.tr_max_60m"
+        return _fixed("f.tr_max_60m", W, 60)
     if "outpay" in s:
         if "since" in s or "ago" in s and not W:
             return "f.mins_since_out"

@@ -612,6 +612,10 @@ def feature_candidates(name, loose=False):
             continue
         if not loose and spec["flt"] and fam != "LOGIN" and not filt_hint:
             continue  # a filtered feature (>= 10000, <= 100, new payee) must be named as such
+        if not loose and spec["cur"] and cur is None:
+            continue  # "this event also counts" must be said in the name
+        if not loose and fam not in (None, "OUT") and set(spec["types"]) != {fam}:
+            continue  # multi-type features (logins + transfers ...) are not one event type
         out.append(fname)
     if not loose and (not fam and not key):
         return []
