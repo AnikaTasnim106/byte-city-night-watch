@@ -315,6 +315,7 @@ def _ordered_pool():
 
 
 ONLY_MODEL = ""  # set only by the debug endpoint to test one model
+PER_CALL_TIMEOUT = float(os.environ.get("PER_CALL_TIMEOUT", "8"))  # one slow endpoint must not eat the whole budget
 
 
 async def _call_llm(client, user_msg, effort, model=None, prefer=0):
@@ -341,7 +342,8 @@ async def _call_llm(client, user_msg, effort, model=None, prefer=0):
         for _ in range(2):
             try:
                 r = await client.post(e["base"].rstrip("/") + "/chat/completions",
-                                      headers={"Authorization": f"Bearer {e['key']}"}, json=body)
+                                      headers={"Authorization": f"Bearer {e['key']}"}, json=body,
+                                      timeout=httpx.Timeout(PER_CALL_TIMEOUT, connect=3.0))
             except httpx.HTTPError as ex:
                 last, r = ex, None
                 e["cool_until"] = time.monotonic() + 5
