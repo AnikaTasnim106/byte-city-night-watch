@@ -55,12 +55,48 @@ PREFERRED_BACKUP = ["openai/gpt-oss-120b", "moonshotai/kimi-k2", "qwen/qwen3-32b
                     "llama-3.3-70b", "openai/gpt-oss-20b", "meta-llama/llama-4-scout"]
 
 
+def _gemini_rank(mid):
+    """Higher is better: newer version first, stable before preview, full before lite."""
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", mid)
+    ver = float(m.group(1)) if m else 0.0
+    return (ver, "preview" not in mid and "exp" not in mid, "lite" not in mid)
+
+
+async def _discover_gemini_models(client, log):
+    """Newer Google accounts can't use older models (404 'no longer available to new users').
+    Add the newest available Flash models after LLM_MODEL, for every key; entries that 404 disable themselves."""
+    if os.environ.get("LLM_MODELS"):
+        return
+    prim = [e for e in POOL if e["base"] == LLM_BASE_URL]
+    if not prim:
+        return
+    try:
+        r = await client.get(LLM_BASE_URL.rstrip("/") + "/models", headers={"Authorization": f"Bearer {prim[0]['key']}"},
+                             timeout=4)
+        ids = [str(m.get("id", "")).replace("models/", "") for m in r.json().get("data", [])]
+    except Exception as ex:
+        log(f"gemini model discovery failed: {ex!r}")
+        return
+    bad = ("image", "tts", "audio", "live", "embedding", "thinking", "native", "robotics", "computer", "8b")
+    flash = [i for i in ids if "gemini" in i and "flash" in i and not any(b in i for b in bad)]
+    flash = sorted(set(flash) - {LLM_MODEL}, key=_gemini_rank, reverse=True)[:3]
+    if not flash:
+        return
+    keys = list(dict.fromkeys(e["key"] for e in prim))
+    others = [e for e in POOL if e["base"] != LLM_BASE_URL]
+    first = [e for e in prim if e["model"] == LLM_MODEL]
+    POOL[:] = first + [{"base": LLM_BASE_URL, "key": k, "model": m, "cool_until": 0.0, "no_effort": False}
+                       for m in flash for k in keys] + others
+    log(f"gemini models: {[LLM_MODEL] + flash}")
+
+
 async def _discover_backup_models(client, log):
     """Ask the backup provider which models exist, so a retired model name never wastes a request."""
     global _DISCOVERED
     if _DISCOVERED:
         return
     _DISCOVERED = True
+    await _discover_gemini_models(client, log)
     backups = [e for e in POOL if e["base"] != LLM_BASE_URL]
     if not backups or os.environ.get("BACKUP_MODELS"):
         return
