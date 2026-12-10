@@ -219,6 +219,10 @@ def normalize_cond(c):
         from features import EVENT_KEYWORDS, is_known_fact
         if not is_known_fact(fact) and "event." + fact in EVENT_KEYWORDS:
             fact = "event." + fact  # e.g. "counterparty.first_seen" is the event field, not a built-in
+        if fact.startswith("f.") and not is_known_fact(fact):
+            cands = feature_candidates(fact)
+            if len(cands) == 1:
+                fact = cands[0]  # an invented name with exactly one matching feature
         op = c.get("op")
         if op not in OPS:
             raise ValueError(f"bad op {op}")
@@ -267,8 +271,10 @@ def check_against_text(text, cond):
     from features import is_known_fact
     for name in _fact_names(cond):
         if not is_known_fact(name) and not name.startswith("undefined."):
+            hint = feature_candidates(name, loose=True)
+            extra = f" Closest keywords: {', '.join(hint)}." if hint else ""
             problems.append(f'"{name}" is not a keyword of the table: use the exact keyword whose meaning matches, '
-                            f'or "undefined.<name>" only if the table has nothing with that meaning')
+                            f'or "undefined.<name>" only if the table has nothing with that meaning.{extra}')
     q = quoted_strings(text)
     for s in strs:
         if s not in q and s not in text and s not in ENUM_VALUES:
@@ -534,3 +540,63 @@ async def _compile_texts(todo, log):
                 CACHE[r["text"]] = results[r["id"]]
                 log(f"compiled {r['id']}: {json.dumps(results[r['id']], ensure_ascii=False)}")
     log(f"compile took {time.monotonic() - start:.2f}s")
+
+
+def feature_candidates(name, loose=False):
+    """Defined features that an invented f.* name most likely means: same window, kind, key and event family.
+    Ambiguity about whether the current event counts is only resolved from the name (inc/exc/earlier)."""
+    n = name.lower()
+    m = re.search(r"(\d+)m(?![a-z])", n)
+    window = int(m.group(1)) if m else None
+    toks = set(re.split(r"[._]", n))
+    key = None
+    if toks & {"cp", "payee", "payees", "payer", "payers", "sender", "senders", "counterparty"}:
+        key = "payee"
+    elif toks & {"dev", "device"} and not toks & {"devices"}:
+        key = "device"
+    elif "card" in toks:
+        key = "card"
+    kind = "count"
+    if toks & {"sum", "amt", "total", "amount"}:
+        kind = "sum"
+    elif toks & {"max", "largest", "biggest"}:
+        kind = "max"
+    elif toks & {"senders", "payers", "agents", "devices", "people", "distinct", "uniq", "unique"}:
+        kind = "distinct"
+    elif toks & {"since", "mins"}:
+        kind = "since"
+    fam = None
+    for words, f in ((("fail", "failed", "failure"), "LOGIN"), (("card",), "CARD_TXN"), (("cash", "cashout", "cashouts", "mfs", "agents"), "MFS_CASHOUT"),
+                     (("bill", "bills"), "BILL_PAY"), (("out", "outgoing"), "OUT"), (("tr", "transfer", "transfers", "senders", "payers", "cp"), "TRANSFER")):
+        if toks & set(words):
+            fam = f
+            break
+    cur = None
+    if toks & {"inc", "incl", "including", "with"}:
+        cur = True
+    elif toks & {"exc", "excl", "excluding", "earlier", "prev", "before", "prior"}:
+        cur = False
+    out = []
+    for fname, spec in FEATURES.items():
+        if window is not None and spec["window"] != window:
+            continue
+        if window is None and kind != "since":
+            continue
+        if kind == "since" and spec["kind"] != "since":
+            continue
+        if kind != "since" and spec["kind"] != kind:
+            continue
+        if key and spec["key"] != key:
+            continue
+        if fam == "OUT" and len(spec["types"]) != 4:
+            continue
+        if fam and fam != "OUT" and fam not in spec["types"]:
+            continue
+        if fam == "LOGIN" and not spec["flt"]:
+            continue
+        if cur is not None and spec["cur"] != cur:
+            continue
+        out.append(fname)
+    if not loose and (not fam and not key):
+        return []
+    return sorted(out)
