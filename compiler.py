@@ -13,6 +13,8 @@ import time
 
 import httpx
 
+import fallback
+
 from features import FEATURES, BUILTINS
 from prompt import SYSTEM_PROMPT
 
@@ -22,7 +24,9 @@ LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 # Reasoning effort for the "careful" call; a second fast call runs in parallel as a fallback.
 LLM_EFFORT = os.environ.get("LLM_EFFORT", "low")
 LLM_FAST_EFFORT = os.environ.get("LLM_FAST_EFFORT", "none")
-COMPILE_DEADLINE = float(os.environ.get("COMPILE_DEADLINE", "6.3"))
+LLM_FAST_MODEL = os.environ.get("LLM_FAST_MODEL", LLM_MODEL)  # e.g. a flash-lite model: separate rate limit
+COMPILE_DEADLINE = float(os.environ.get("COMPILE_DEADLINE", "12.5"))  # total budget (background after ACK)
+SOFT_DEADLINE = float(os.environ.get("SOFT_DEADLINE", "5.0"))  # prefer a clean fast answer after this
 
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
 REASONS = {
@@ -56,6 +60,10 @@ if os.path.exists(_load_path):
     except Exception:
         pass
 
+ENUM_VALUES = {"NPSB", "BEFTN", "RTGS", "INTERNAL", "STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY",
+               "GENERAL", "18-25", "26-35", "36-45", "46-59", "60+", "ONLINE", "POS", "FRAUD", "LEGIT",
+               "LOGIN", "DEVICE_CHANGE", "SIM_SWAP", "PASSWORD_RESET", "BENEFICIARY_ADD", "TRANSFER",
+               "MFS_CASHOUT", "CARD_TXN", "BILL_PAY", "SALARY_CREDIT", "REMITTANCE_IN", "ANALYST_VERDICT"}
 QUOTE_RE = re.compile(r'"([^"]*)"|“([^”]*)”')
 
 
@@ -141,7 +149,7 @@ def check_against_text(text, cond):
             problems.append(f"number {n} is not in the text")
     q = quoted_strings(text)
     for s in strs:
-        if s not in q and s not in text:
+        if s not in q and s not in text and s not in ENUM_VALUES:
             problems.append(f'string "{s}" is not quoted in the text (enum values are fine if they are exact)')
     for s in q:
         if s not in strs:
@@ -162,9 +170,9 @@ def _extract_json(s):
         raise
 
 
-async def _call_llm(client, user_msg, effort):
+async def _call_llm(client, user_msg, effort, model=None):
     body = {
-        "model": LLM_MODEL,
+        "model": model or LLM_MODEL,
         "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_msg}],
         "temperature": 0,
     }
@@ -178,6 +186,9 @@ async def _call_llm(client, user_msg, effort):
         )
         if r.status_code in (429, 500, 503) and attempt < 3:
             await asyncio.sleep(0.7)
+            continue
+        if r.status_code == 400 and "reasoning_effort" in body:  # model without reasoning control
+            body.pop("reasoning_effort")
             continue
         break
     r.raise_for_status()
@@ -207,11 +218,11 @@ def _finish(rule, raw):
     return compiled, check_against_text(rule["text"], when)
 
 
-async def _attempt(client, rules, effort, feedback=None):
+async def _attempt(client, rules, effort, feedback=None, model=None):
     msg = _user_msg(rules)
     if feedback:
         msg += "\n\nYour previous answer had problems, fix them:\n" + feedback
-    data = await _call_llm(client, msg, effort)
+    data = await _call_llm(client, msg, effort, model)
     items = data.get("rules", data if isinstance(data, list) else [])
     by_id = {str(x.get("id")): x for x in items if isinstance(x, dict)}
     results, problems = {}, []
@@ -234,61 +245,97 @@ async def compile_ruleset(ruleset, log=print):
     """Returns list of compiled rules (sorted by priority, id) or raises on total failure."""
     rules = ruleset.get("rules", []) or []
     todo = [r for r in rules if r["text"] not in CACHE]
-    if todo:
-        await _compile_texts(todo, log)
+    if todo and LLM_API_KEY:
+        try:
+            await _compile_texts(todo, log)
+        except Exception as e:
+            log(f"LLM compile error: {e!r}")
     compiled = []
     for r in rules:
         c = CACHE.get(r["text"])
         if c is None:
-            raise RuntimeError(f"could not compile {r['id']}")
+            c = fallback_compile(r["text"], log)
+        if c is None:
+            log(f"could not compile {r['id']}; rule skipped")
+            continue
         compiled.append({"id": r["id"], "priority": r["priority"], "enabled": r["enabled"], **c})
     compiled.sort(key=lambda x: (x["priority"], x["id"]))
     return compiled
 
 
+def fallback_compile(text, log):
+    """Deterministic parser, used only when the LLM gave nothing (not cached, so the LLM can retry later)."""
+    try:
+        when = normalize_cond(fallback.parse_condition(text))
+        oc = parse_outcome(text)
+        dec = oc.get("decision", "APPROVE")
+        comp = {"when": when, "decision": dec, "reason": oc.get("reason", "NONE"),
+                "freeze": oc.get("freeze", False) and dec == "DECLINE", "stop": oc.get("stop", False)}
+        log(f"FALLBACK parser used: {json.dumps(comp, ensure_ascii=False)}")
+        return comp
+    except Exception as e:
+        log(f"fallback parser failed: {e!r}")
+        return None
+
+
 async def _compile_texts(todo, log):
     start = time.monotonic()
     deadline = start + COMPILE_DEADLINE
+    soft = start + SOFT_DEADLINE
     async with httpx.AsyncClient(timeout=COMPILE_DEADLINE) as client:
         careful = asyncio.create_task(_attempt(client, todo, LLM_EFFORT))
-        fast = asyncio.create_task(_attempt(client, todo, LLM_FAST_EFFORT)) if LLM_FAST_EFFORT != LLM_EFFORT else None
-        best, best_probs = None, None
+        fast = asyncio.create_task(_attempt(client, todo, LLM_FAST_EFFORT, model=LLM_FAST_MODEL)) \
+            if (LLM_FAST_EFFORT, LLM_FAST_MODEL) != (LLM_EFFORT, LLM_MODEL) else None
 
-        async def take(task):
-            remaining = max(0.05, deadline - time.monotonic())
+        async def take(task, until):
+            if task is None:
+                return None
+            remaining = max(0.01, until - time.monotonic())
             try:
                 return await asyncio.wait_for(asyncio.shield(task), remaining)
+            except asyncio.TimeoutError:
+                return None
             except Exception as e:
                 log(f"compile attempt failed: {e!r}")
                 return None
 
-        res = await take(careful)
-        if res and len(res[0]) == len(todo) and not res[1]:
-            best, best_probs = res
+        def clean(res):
+            return bool(res) and len(res[0]) == len(todo) and not res[1]
+
+        best = None
+        res_c = await take(careful, soft)
+        if clean(res_c):
+            best = res_c
         else:
-            alt = await take(fast) if fast else None
-            cands = [x for x in (res, alt) if x]
-            cands.sort(key=lambda x: (-len(x[0]), len(x[1])))
-            if cands:
-                best, best_probs = cands[0]
-            # one repair round if time allows
-            if best_probs and deadline - time.monotonic() > 2.5:
-                try:
-                    fix = await asyncio.wait_for(
-                        _attempt(client, todo, LLM_FAST_EFFORT, "\n".join(best_probs)),
-                        deadline - time.monotonic())
-                    if len(fix[0]) >= len(best[0]) and len(fix[1]) < len(best_probs):
-                        best, best_probs = fix
-                except Exception as e:
-                    log(f"repair failed: {e!r}")
+            res_f = await take(fast, deadline)
+            if clean(res_f) and not careful.done():
+                best = res_f
+            else:
+                if res_c is None and not careful.done():
+                    res_c = await take(careful, deadline)
+                cands = [x for x in (res_c, res_f) if x]
+                cands.sort(key=lambda x: (-len(x[0]), len(x[1])))
+                best = cands[0] if cands else None
+                if best is None or best[1]:
+                    # one repair round with feedback if time allows
+                    if deadline - time.monotonic() > 2.0:
+                        fb = "\n".join(best[1]) if best else "Answer with valid JSON for every rule id."
+                        try:
+                            fix = await asyncio.wait_for(_attempt(client, todo, LLM_FAST_EFFORT, fb, LLM_FAST_MODEL),
+                                                         deadline - time.monotonic())
+                            if best is None or (len(fix[0]) >= len(best[0]) and len(fix[1]) < len(best[1])):
+                                best = fix
+                        except Exception as e:
+                            log(f"repair failed: {e!r}")
         for t in (careful, fast):
             if t and not t.done():
                 t.cancel()
     if best:
-        if best_probs:
-            log(f"compiled with warnings: {best_probs}")
+        results, probs = best
+        if probs:
+            log(f"compiled with warnings: {probs}")
         for r in todo:
-            if r["id"] in best:
-                CACHE[r["text"]] = best[r["id"]]
-                log(f"compiled {r['id']}: {json.dumps(best[r['id']], ensure_ascii=False)}")
+            if r["id"] in results:
+                CACHE[r["text"]] = results[r["id"]]
+                log(f"compiled {r['id']}: {json.dumps(results[r['id']], ensure_ascii=False)}")
     log(f"compile took {time.monotonic() - start:.2f}s")

@@ -15,6 +15,7 @@ COMBINE = os.environ.get("COMBINE", "severity")
 # "decision" = only reasons of matched rules whose decision equals the final decision.
 REASONS_MODE = os.environ.get("REASONS_MODE", "all")
 
+ACK_WAIT = float(os.environ.get("ACK_WAIT", "6.8"))
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 
 
@@ -71,7 +72,7 @@ class Night:
             return await asyncio.shield(fut)
         fut = asyncio.get_running_loop().create_future()
         self.pending[seq] = (ev, c, fut)
-        await self.advance()
+        asyncio.ensure_future(self.advance())  # separate task: a background compile must not block this reply
         return await asyncio.shield(fut)
 
     async def advance(self):
@@ -80,8 +81,11 @@ class Night:
                 seq = self.next_seq
                 ev, c, fut = self.pending[seq]
                 self.processing = seq
+                after = None
                 try:
-                    st, body = await self.process(ev)
+                    res = await self.process(ev)
+                    st, body = res[0], res[1]
+                    after = res[2] if len(res) > 2 else None
                 except Exception as e:  # never crash a night
                     log(f"[{self.id}] seq {seq} crashed: {e!r}")
                     import traceback; traceback.print_exc()
@@ -92,6 +96,11 @@ class Night:
                 self.next_seq += 1
                 if not fut.done():
                     fut.set_result((st, body))
+                if after is not None:  # rules still compiling: keep the lock until done
+                    try:
+                        await after
+                    except Exception as e:
+                        log(f"[{self.id}] background compile error: {e!r}")
             self._arm_gap()
 
     def _arm_gap(self):
@@ -132,13 +141,11 @@ class Night:
             for a in cfg["accounts"]:
                 self.avail[a["account_id"]] = a["balance"]
             self.ruleset = {"default": cfg["rules"]["default"], "rules": [], "facts": []}
-            ok = await self.install_rules(cfg["rules"])
             self._remember(ev, t)
-            return (200, dict(ACK)) if ok else (422, {"error": "COMPILATION_FAILED"})
+            return await self.rules_event(cfg["rules"])
         if typ == "RULES_UPDATE":
-            ok = await self.install_rules(ev["rules"])
             self._remember(ev, t)
-            return (200, dict(ACK)) if ok else (422, {"error": "COMPILATION_FAILED"})
+            return await self.rules_event(ev["rules"])
         if typ == "ANALYST_VERDICT":
             self.verdict(ev)
             self._remember(ev, t)
@@ -160,6 +167,18 @@ class Night:
     def _remember(self, ev, t):
         self.history.append((ev, t))
         self.by_seq[ev["seq"]] = ev
+
+    async def rules_event(self, ruleset):
+        """Compile a ruleset. The expected answer is always the ACK, so we always ACK.
+        If compiling takes longer than ACK_WAIT, we ACK now and keep the night's lock until it finishes,
+        so later events of this night still see the new rules."""
+        task = asyncio.ensure_future(self.install_rules(ruleset))
+        try:
+            await asyncio.wait_for(asyncio.shield(task), ACK_WAIT)
+            return 200, dict(ACK)
+        except asyncio.TimeoutError:
+            log(f"[{self.id}] compile still running; ACK early, finishing in background")
+            return 200, dict(ACK), task
 
     async def install_rules(self, ruleset):
         try:

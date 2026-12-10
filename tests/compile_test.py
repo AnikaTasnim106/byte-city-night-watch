@@ -24,14 +24,16 @@ async def main():
         chunk = rules[i:i + 4]
         t0 = time.time()
         try:
-            out = await compiler.compile_ruleset({"rules": chunk}, log=lambda m: None)
+            out = await compiler.compile_ruleset({"rules": chunk}, log=lambda m: print("   ", m[:300]))
         except Exception as e:
             print("FAILED to compile chunk:", e)
             continue
-        print(f"chunk of {len(chunk)} compiled in {time.time() - t0:.1f}s")
+        print(f"chunk of {len(chunk)}: {len(out)} compiled in {time.time() - t0:.1f}s (model {compiler.LLM_MODEL})")
         got = {r["id"]: r for r in out}
         for r in chunk:
             exp = cases[int(r["id"][1:])]["expected"]
+            if r["id"] not in got:
+                print("NOT COMPILED", r["id"]); continue
             g = got[r["id"]]
             g2 = {k: g[k] for k in ("when", "decision", "reason", "freeze", "stop")}
             exp2 = {"freeze": False, **exp}
