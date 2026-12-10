@@ -32,6 +32,26 @@ async def root():
     return {"status": "ok", "service": "night-watch"}
 
 
+@app.post("/debug/compile")
+async def debug_compile(request: Request):
+    """Test the rule compiler on the server (uses the server's LLM key). Locked by DEBUG_TOKEN; off if unset."""
+    import os
+    import compiler
+    token = os.environ.get("DEBUG_TOKEN", "")
+    if not token or request.headers.get("x-debug-token") != token:
+        return JSONResponse({"error": "NOT_FOUND"}, status_code=404)
+    body = json.loads(await request.body())
+    texts = body.get("texts", [])
+    if body.get("fresh"):
+        for t in texts:
+            compiler.CACHE.pop(t, None)
+    logs = []
+    t0 = time.time()
+    rules = [{"id": f"T{i}", "priority": i, "enabled": True, "text": t} for i, t in enumerate(texts)]
+    out = await compiler.compile_ruleset({"rules": rules}, log=logs.append)
+    return {"seconds": round(time.time() - t0, 2), "model": compiler.LLM_MODEL, "compiled": out, "logs": logs}
+
+
 @app.post("/decide")
 async def decide(request: Request):
     raw = await request.body()
