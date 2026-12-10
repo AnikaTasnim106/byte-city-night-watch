@@ -1,0 +1,95 @@
+"""Night Watch — Byte City Bank's real-time rule engine (RUET CSE Fest 2K27, Mission 01).
+
+Run: uvicorn app:app --host 0.0.0.0 --port $PORT --workers 1   (ONE worker: state lives in memory)
+"""
+import asyncio
+import json
+import time
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from engine import Night, log
+from features import MONEY_EVENTS
+from validate import validate_static, Bad
+
+app = FastAPI()
+NIGHTS = {}
+NIGHT_TTL = 6 * 3600  # forget nights idle for 6 hours
+
+
+def err(status, code):
+    return JSONResponse({"error": code}, status_code=status)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.get("/")
+async def root():
+    return {"status": "ok", "service": "night-watch"}
+
+
+@app.post("/decide")
+async def decide(request: Request):
+    raw = await request.body()
+    try:
+        ev = json.loads(raw)
+    except Exception:
+        return err(400, "MALFORMED_JSON")
+    if not isinstance(ev, dict):
+        return err(400, "MALFORMED_JSON")
+    try:
+        validate_static(ev)
+    except Bad as b:
+        return err(400, b.code)
+
+    sid = ev["session_id"]
+    night = NIGHTS.get(sid)
+    if ev["type"] == "SESSION_START":
+        if night is None:
+            night = Night(sid)
+            NIGHTS[sid] = night
+    elif night is None:
+        return err(400, "UNKNOWN_SESSION")
+
+    # account checks need the night's config
+    if ev["type"] in MONEY_EVENTS:
+        accounts = night_accounts(night)
+        if accounts is not None:
+            if ev["account_id"] not in accounts:
+                return err(400, "UNKNOWN_ACCOUNT")
+            if ev["type"] == "TRANSFER" and ev["rail"] == "INTERNAL" \
+                    and ev["counterparty"]["account_id"] not in accounts:
+                return err(400, "UNKNOWN_ACCOUNT")
+
+    try:
+        status, body = await asyncio.wait_for(night.submit(ev), timeout=7.6)
+    except asyncio.TimeoutError:
+        log(f"[{sid}] seq {ev['seq']} timed out")
+        return JSONResponse({"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []})
+    return JSONResponse(body, status_code=status)
+
+
+def night_accounts(night):
+    if night.config is not None:
+        return {a["account_id"] for a in night.config["accounts"]}
+    for ev, _, _ in night.pending.values():
+        if ev["type"] == "SESSION_START":
+            return {a["account_id"] for a in ev["config"]["accounts"]}
+    return None
+
+
+async def janitor():
+    while True:
+        await asyncio.sleep(600)
+        now = time.time()
+        for sid in [s for s, n in NIGHTS.items() if now - n.last_touch > NIGHT_TTL]:
+            NIGHTS.pop(sid, None)
+
+
+@app.on_event("startup")
+async def startup():
+    asyncio.create_task(janitor())

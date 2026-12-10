@@ -1,0 +1,294 @@
+"""Turns the desk's English rule texts into exact rules.
+
+- Outcome (decision, reason, freeze, stop) is read deterministically: the desk always uses fixed words.
+- Condition is translated by an LLM (any OpenAI-compatible API, default Gemini), then checked:
+  numbers and quoted strings in the text must match the compiled values, operators must be valid.
+- Results are cached by rule text, so a text is only ever translated once per process.
+"""
+import asyncio
+import json
+import os
+import re
+import time
+
+import httpx
+
+from features import FEATURES, BUILTINS
+from prompt import SYSTEM_PROMPT
+
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-2.5-flash")
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
+# Reasoning effort for the "careful" call; a second fast call runs in parallel as a fallback.
+LLM_EFFORT = os.environ.get("LLM_EFFORT", "low")
+LLM_FAST_EFFORT = os.environ.get("LLM_FAST_EFFORT", "none")
+COMPILE_DEADLINE = float(os.environ.get("COMPILE_DEADLINE", "6.3"))
+
+OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
+REASONS = {
+    "account takeover": "ACCOUNT_TAKEOVER",
+    "mule activity": "MULE_ACTIVITY",
+    "social engineering scam": "SOCIAL_ENGINEERING_SCAM",
+    "card testing": "CARD_TESTING",
+    "dormant reactivation": "DORMANT_REACTIVATION",
+    "no fraud reason": "NONE",
+}
+
+# Names an LLM may plausibly produce for a defined feature with identical meaning.
+ALIASES = {
+    "f.failed_logins_25m": "f.failed_25m",
+    "f.out_count_60m": "f.out_cnt_60m",
+    "f.card_count_5m": "f.card_cnt_5m",
+    "f.card_count_15m": "f.card_txn_15m",
+    "f.card_count_30m": "f.card_30m",
+    "f.card_cnt_10m": "f.card_count_10m",
+    "f.card_txn_10m": "f.card_count_10m",
+    "f.card_txn_30m": "f.card_30m",
+    "f.card_txn_5m": "f.card_cnt_5m",
+    "f.cashouts_60m_customer": "f.cash_count_60m",
+}
+
+CACHE = {}  # text -> compiled {"when","decision","reason","freeze","stop"}
+_load_path = os.path.join(os.path.dirname(__file__), "compiled_cache.json")
+if os.path.exists(_load_path):
+    try:
+        CACHE.update(json.load(open(_load_path, encoding="utf-8")))
+    except Exception:
+        pass
+
+QUOTE_RE = re.compile(r'"([^"]*)"|“([^”]*)”')
+
+
+def strip_quotes(text):
+    return QUOTE_RE.sub(" QUOTED ", text)
+
+
+def quoted_strings(text):
+    return [a + b for a, b in QUOTE_RE.findall(text)]
+
+
+def parse_outcome(text):
+    """Deterministic outcome reading. Returns dict or None if ambiguous."""
+    t = strip_quotes(text).lower().replace("’", "'")
+    decs = set()
+    for word, dec in (("approve", "APPROVE"), ("hold", "HOLD"), ("decline", "DECLINE")):
+        if re.search(r"\b" + word + r"\b", t):
+            decs.add(dec)
+    reasons = [code for phrase, code in REASONS.items() if phrase in t]
+    freeze = "freeze the account" in t or "freeze their account" in t or "freeze it" in t
+    stop_yes = bool(re.search(r"(don't|do not|dont) check any further rules", t))
+    stop_no = "keep checking the rest" in t
+    out = {}
+    if len(decs) == 1:
+        out["decision"] = decs.pop()
+    if len(set(reasons)) == 1:
+        out["reason"] = reasons[0]
+    out["freeze"] = freeze
+    if stop_yes != stop_no:
+        out["stop"] = stop_yes
+    return out
+
+
+def normalize_cond(c):
+    if not isinstance(c, dict):
+        raise ValueError("condition is not an object")
+    for k in ("all", "any"):
+        if k in c:
+            if not isinstance(c[k], list):
+                raise ValueError(f"{k} not list")
+            return {k: [normalize_cond(x) for x in c[k]]}
+    if "not" in c:
+        return {"not": normalize_cond(c["not"])}
+    if "fact" in c:
+        fact = str(c["fact"]).strip()
+        fact = ALIASES.get(fact, fact)
+        op = c.get("op")
+        if op not in OPS:
+            raise ValueError(f"bad op {op}")
+        out = {"fact": fact, "op": op, "value": c.get("value")}
+        if op in ("in", "not_in", "contains_any") and not isinstance(out["value"], list):
+            out["value"] = [out["value"]]
+        return out
+    raise ValueError("unknown condition form")
+
+
+def _walk_values(c, nums, strs):
+    if "all" in c or "any" in c:
+        for x in c.get("all", c.get("any", [])):
+            _walk_values(x, nums, strs)
+    elif "not" in c:
+        _walk_values(c["not"], nums, strs)
+    else:
+        vals = c["value"] if isinstance(c["value"], list) else [c["value"]]
+        for v in vals:
+            if isinstance(v, bool):
+                continue
+            if isinstance(v, (int, float)):
+                nums.append(v)
+            elif isinstance(v, str):
+                strs.append(v)
+
+
+def check_against_text(text, cond):
+    """Cheap sanity checks: every compiled number/string appears in the text, every quoted string is used."""
+    problems = []
+    nums, strs = [], []
+    _walk_values(cond, nums, strs)
+    bare = strip_quotes(text)
+    text_nums = [int(x) for x in re.findall(r"(?<![\w.])-?\d+", bare)]
+    for n in nums:
+        if n not in text_nums:
+            problems.append(f"number {n} is not in the text")
+    q = quoted_strings(text)
+    for s in strs:
+        if s not in q and s not in text:
+            problems.append(f'string "{s}" is not quoted in the text (enum values are fine if they are exact)')
+    for s in q:
+        if s not in strs:
+            problems.append(f'quoted text "{s}" from the rule is not used as a value')
+    return problems
+
+
+def _extract_json(s):
+    s = s.strip()
+    s = re.sub(r"^```(?:json)?", "", s).strip()
+    s = re.sub(r"```$", "", s).strip()
+    try:
+        return json.loads(s)
+    except Exception:
+        m = re.search(r"\{.*\}", s, re.S)
+        if m:
+            return json.loads(m.group(0))
+        raise
+
+
+async def _call_llm(client, user_msg, effort):
+    body = {
+        "model": LLM_MODEL,
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_msg}],
+        "temperature": 0,
+    }
+    if effort:
+        body["reasoning_effort"] = effort
+    for attempt in range(4):
+        r = await client.post(
+            LLM_BASE_URL.rstrip("/") + "/chat/completions",
+            headers={"Authorization": f"Bearer {LLM_API_KEY}"},
+            json=body,
+        )
+        if r.status_code in (429, 500, 503) and attempt < 3:
+            await asyncio.sleep(0.7)
+            continue
+        break
+    r.raise_for_status()
+    return _extract_json(r.json()["choices"][0]["message"]["content"])
+
+
+def _user_msg(rules):
+    payload = [{"id": r["id"], "text": r["text"]} for r in rules]
+    return ("Compile these rules. Answer with JSON only: "
+            '{"rules":[{"id":...,"when":<condition>,"decision":...,"reason":...,"freeze":...,"stop":...}]}\n\n'
+            + json.dumps(payload, ensure_ascii=False, indent=1))
+
+
+def _finish(rule, raw):
+    """Merge LLM output with the deterministic outcome; returns (compiled, problems)."""
+    when = normalize_cond(raw.get("when", {"all": []}))
+    oc = parse_outcome(rule["text"])
+    dec = oc.get("decision", raw.get("decision"))
+    reason = oc.get("reason", raw.get("reason"))
+    freeze = bool(oc.get("freeze", raw.get("freeze", False))) and dec == "DECLINE"
+    stop = oc.get("stop", raw.get("stop", False))
+    if dec not in ("APPROVE", "HOLD", "DECLINE"):
+        dec = "APPROVE"
+    if reason not in set(REASONS.values()):
+        reason = "NONE"
+    compiled = {"when": when, "decision": dec, "reason": reason, "freeze": freeze, "stop": bool(stop)}
+    return compiled, check_against_text(rule["text"], when)
+
+
+async def _attempt(client, rules, effort, feedback=None):
+    msg = _user_msg(rules)
+    if feedback:
+        msg += "\n\nYour previous answer had problems, fix them:\n" + feedback
+    data = await _call_llm(client, msg, effort)
+    items = data.get("rules", data if isinstance(data, list) else [])
+    by_id = {str(x.get("id")): x for x in items if isinstance(x, dict)}
+    results, problems = {}, []
+    for r in rules:
+        raw = by_id.get(r["id"])
+        if raw is None:
+            problems.append(f"{r['id']}: missing from answer")
+            continue
+        try:
+            comp, probs = _finish(r, raw)
+        except Exception as e:  # malformed condition
+            problems.append(f"{r['id']}: {e}")
+            continue
+        results[r["id"]] = comp
+        problems += [f"{r['id']}: {p}" for p in probs]
+    return results, problems
+
+
+async def compile_ruleset(ruleset, log=print):
+    """Returns list of compiled rules (sorted by priority, id) or raises on total failure."""
+    rules = ruleset.get("rules", []) or []
+    todo = [r for r in rules if r["text"] not in CACHE]
+    if todo:
+        await _compile_texts(todo, log)
+    compiled = []
+    for r in rules:
+        c = CACHE.get(r["text"])
+        if c is None:
+            raise RuntimeError(f"could not compile {r['id']}")
+        compiled.append({"id": r["id"], "priority": r["priority"], "enabled": r["enabled"], **c})
+    compiled.sort(key=lambda x: (x["priority"], x["id"]))
+    return compiled
+
+
+async def _compile_texts(todo, log):
+    start = time.monotonic()
+    deadline = start + COMPILE_DEADLINE
+    async with httpx.AsyncClient(timeout=COMPILE_DEADLINE) as client:
+        careful = asyncio.create_task(_attempt(client, todo, LLM_EFFORT))
+        fast = asyncio.create_task(_attempt(client, todo, LLM_FAST_EFFORT)) if LLM_FAST_EFFORT != LLM_EFFORT else None
+        best, best_probs = None, None
+
+        async def take(task):
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                return await asyncio.wait_for(asyncio.shield(task), remaining)
+            except Exception as e:
+                log(f"compile attempt failed: {e!r}")
+                return None
+
+        res = await take(careful)
+        if res and len(res[0]) == len(todo) and not res[1]:
+            best, best_probs = res
+        else:
+            alt = await take(fast) if fast else None
+            cands = [x for x in (res, alt) if x]
+            cands.sort(key=lambda x: (-len(x[0]), len(x[1])))
+            if cands:
+                best, best_probs = cands[0]
+            # one repair round if time allows
+            if best_probs and deadline - time.monotonic() > 2.5:
+                try:
+                    fix = await asyncio.wait_for(
+                        _attempt(client, todo, LLM_FAST_EFFORT, "\n".join(best_probs)),
+                        deadline - time.monotonic())
+                    if len(fix[0]) >= len(best[0]) and len(fix[1]) < len(best_probs):
+                        best, best_probs = fix
+                except Exception as e:
+                    log(f"repair failed: {e!r}")
+        for t in (careful, fast):
+            if t and not t.done():
+                t.cancel()
+    if best:
+        if best_probs:
+            log(f"compiled with warnings: {best_probs}")
+        for r in todo:
+            if r["id"] in best:
+                CACHE[r["text"]] = best[r["id"]]
+                log(f"compiled {r['id']}: {json.dumps(best[r['id']], ensure_ascii=False)}")
+    log(f"compile took {time.monotonic() - start:.2f}s")

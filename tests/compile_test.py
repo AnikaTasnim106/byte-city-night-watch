@@ -1,0 +1,47 @@
+"""Check the LLM compiler on rule texts with known answers. Run locally with your key:
+
+  export LLM_API_KEY=...            (Windows PowerShell: $env:LLM_API_KEY="...")
+  python tests/compile_test.py      (add your own cases to tests/compile_cases.json)
+"""
+import asyncio
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import compiler  # noqa: E402
+
+compiler.CACHE.clear()  # don't use the seeded cache: we want to test the LLM
+
+
+async def main():
+    cases = json.load(open(os.path.join(os.path.dirname(__file__), "compile_cases.json"), encoding="utf-8"))
+    rules = [{"id": f"T{i}", "priority": i, "enabled": True, "text": c["text"]} for i, c in enumerate(cases)]
+    ok = 0
+    # compile in rulesets of up to 4 rules, like the grader would send
+    for i in range(0, len(rules), 4):
+        chunk = rules[i:i + 4]
+        t0 = time.time()
+        try:
+            out = await compiler.compile_ruleset({"rules": chunk}, log=lambda m: None)
+        except Exception as e:
+            print("FAILED to compile chunk:", e)
+            continue
+        print(f"chunk of {len(chunk)} compiled in {time.time() - t0:.1f}s")
+        got = {r["id"]: r for r in out}
+        for r in chunk:
+            exp = cases[int(r["id"][1:])]["expected"]
+            g = got[r["id"]]
+            g2 = {k: g[k] for k in ("when", "decision", "reason", "freeze", "stop")}
+            exp2 = {"freeze": False, **exp}
+            exp2["when"] = compiler.normalize_cond(exp2["when"])
+            if json.dumps(g2, sort_keys=True) == json.dumps(exp2, sort_keys=True):
+                ok += 1
+            else:
+                print(f"\nMISMATCH {r['id']}: {r['text']}\n  expected: {json.dumps(exp2, ensure_ascii=False)}"
+                      f"\n  got:      {json.dumps(g2, ensure_ascii=False)}")
+    print(f"\n{ok}/{len(rules)} exactly right")
+
+
+asyncio.run(main())
