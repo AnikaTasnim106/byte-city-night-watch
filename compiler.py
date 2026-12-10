@@ -175,7 +175,7 @@ def quoted_strings(text):
 
 DEC_WORDS = (("approve", "APPROVE"), ("hold", "HOLD"), ("decline", "DECLINE"))
 # "hold" is also an ordinary verb in conditions ("when all of these hold:", "both hold"): never a decision there
-NOT_DECISION_HOLD = re.compile(r"\b(?:these|those|they|both|conditions?|things|all|which|that)\s+(?:all\s+)?hold\b"
+NOT_DECISION_HOLD = re.compile(r"\b(?:these|those|they|both|conditions?|things|all|which|that|following|facts|true)\s+(?:all\s+)?hold\b"
                                r"|\bhold\s+(?:true|at the same time|together)\b")
 
 
@@ -183,15 +183,15 @@ def parse_outcome(text):
     """Deterministic outcome reading. Returns dict; a key is left out when the text is ambiguous."""
     t = strip_quotes(text).lower().replace("’", "'")
     # 1) the desk's outcome form: "approve it" / "hold it (for the analysts)" / "decline it"
-    decs = {dec for word, dec in DEC_WORDS if re.search(r"\b" + word + r"\s+(?:it|this|the payment|the transfer)\b", t)}
+    decs = {dec for word, dec in DEC_WORDS if re.search(r"\b" + word + r"\s+(?:it|this|the (?:payment|transfer|cash-out|card payment|bill payment|transaction|event))\b", t)}
     if len(decs) != 1:
         # 2) any decision word, ignoring "hold" used as a verb in the condition
         t2 = NOT_DECISION_HOLD.sub(" ", t)
         decs = {dec for word, dec in DEC_WORDS if re.search(r"\b" + word + r"\b", t2)}
     reasons = [code for phrase, code in REASONS.items() if phrase in t]
-    freeze = "freeze the account" in t or "freeze their account" in t or "freeze it" in t
-    stop_yes = bool(re.search(r"(don't|do not|dont) check any further rules", t))
-    stop_no = "keep checking the rest" in t
+    freeze = bool(re.search(r"\bfreeze\b", t))  # quoted text is stripped; conditions never use the word
+    stop_yes = bool(re.search(r"(?:don't|do not|dont)\s+check\s+(?:any\s+)?(?:further|more|other|remaining)\s+rules", t))
+    stop_no = bool(re.search(r"keep checking", t))
     out = {}
     if len(decs) == 1:
         out["decision"] = decs.pop()
@@ -567,6 +567,9 @@ def feature_candidates(name, loose=False):
         kind = "distinct"
     elif toks & {"since", "mins"}:
         kind = "since"
+    filt_hint = bool(toks & {"big", "large", "10000", "10k", "small", "100", "new", "never", "unseen"})
+    if toks & {"current", "cur", "this", "self", "now"}:
+        toks |= {"inc"}
     fam = None
     for words, f in ((("fail", "failed", "failure"), "LOGIN"), (("card",), "CARD_TXN"), (("cash", "cashout", "cashouts", "mfs", "agents"), "MFS_CASHOUT"),
                      (("bill", "bills"), "BILL_PAY"), (("out", "outgoing"), "OUT"), (("tr", "transfer", "transfers", "senders", "payers", "cp"), "TRANSFER")):
@@ -574,10 +577,19 @@ def feature_candidates(name, loose=False):
             fam = f
             break
     cur = None
-    if toks & {"inc", "incl", "including", "with"}:
+    if toks & {"inc", "incl", "including", "with", "current", "cur"}:
         cur = True
     elif toks & {"exc", "excl", "excluding", "earlier", "prev", "before", "prior"}:
         cur = False
+    if key is None:  # account vs customer must be said, except where the table has only one
+        if toks & {"cust", "customer", "customers", "user"}:
+            key = "customer"
+        elif toks & {"acc", "acct", "account", "accounts"}:
+            key = "account"
+        elif fam == "LOGIN" or kind == "since":
+            key = None
+        elif fam in ("OUT", "BILL_PAY", "MFS_CASHOUT", "TRANSFER"):
+            key = "account"
     out = []
     for fname, spec in FEATURES.items():
         if window is not None and spec["window"] != window:
@@ -592,12 +604,14 @@ def feature_candidates(name, loose=False):
             continue
         if fam == "OUT" and len(spec["types"]) != 4:
             continue
-        if fam and fam != "OUT" and fam not in spec["types"]:
+        if fam and fam != "OUT" and (fam not in spec["types"] or len(spec["types"]) == 4):
             continue
         if fam == "LOGIN" and not spec["flt"]:
             continue
         if cur is not None and spec["cur"] != cur:
             continue
+        if not loose and spec["flt"] and fam != "LOGIN" and not filt_hint:
+            continue  # a filtered feature (>= 10000, <= 100, new payee) must be named as such
         out.append(fname)
     if not loose and (not fam and not key):
         return []
