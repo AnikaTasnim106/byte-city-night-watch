@@ -40,7 +40,7 @@ def _build_pool():
             pool.append({"base": LLM_BASE_URL, "key": k, "model": m})
     b_keys = [k.strip() for k in os.environ.get("BACKUP_API_KEY", "").split(",") if k.strip()]
     b_base = os.environ.get("BACKUP_BASE_URL", "https://api.groq.com/openai/v1")
-    for m in [x.strip() for x in os.environ.get("BACKUP_MODELS", "openai/gpt-oss-120b,llama-3.3-70b-versatile").split(",") if x.strip()]:
+    for m in [x.strip() for x in os.environ.get("BACKUP_MODELS", "openai/gpt-oss-120b").split(",") if x.strip()]:
         for k in b_keys:
             pool.append({"base": b_base, "key": k, "model": m})
     for e in pool:
@@ -50,6 +50,42 @@ def _build_pool():
 
 
 POOL = _build_pool()
+_DISCOVERED = False
+PREFERRED_BACKUP = ["openai/gpt-oss-120b", "moonshotai/kimi-k2", "qwen/qwen3-32b", "meta-llama/llama-4-maverick",
+                    "llama-3.3-70b", "openai/gpt-oss-20b", "meta-llama/llama-4-scout"]
+
+
+async def _discover_backup_models(client, log):
+    """Ask the backup provider which models exist, so a retired model name never wastes a request."""
+    global _DISCOVERED
+    if _DISCOVERED:
+        return
+    _DISCOVERED = True
+    backups = [e for e in POOL if e["base"] != LLM_BASE_URL]
+    if not backups or os.environ.get("BACKUP_MODELS"):
+        return
+    e0 = backups[0]
+    try:
+        r = await client.get(e0["base"].rstrip("/") + "/models", headers={"Authorization": f"Bearer {e0['key']}"},
+                             timeout=4)
+        ids = [m.get("id", "") for m in r.json().get("data", [])]
+    except Exception as ex:
+        log(f"backup model discovery failed: {ex!r}")
+        return
+    chosen = []
+    for pref in PREFERRED_BACKUP:
+        for i in ids:
+            if i.startswith(pref) and i not in chosen and "guard" not in i:
+                chosen.append(i)
+    chosen = chosen[:2]
+    if not chosen:
+        return
+    keys = list(dict.fromkeys(e["key"] for e in backups))
+    POOL[:] = [e for e in POOL if e["base"] == LLM_BASE_URL]
+    for m in chosen:
+        for k in keys:
+            POOL.append({"base": e0["base"], "key": k, "model": m, "cool_until": 0.0, "no_effort": False})
+    log(f"backup models: {chosen}")
 COMPILE_DEADLINE = float(os.environ.get("COMPILE_DEADLINE", "12.5"))  # total budget (background after ACK)
 SOFT_DEADLINE = float(os.environ.get("SOFT_DEADLINE", "5.0"))  # prefer a clean fast answer after this
 
@@ -174,6 +210,14 @@ def _walk_values(c, nums, strs):
                 strs.append(v)
 
 
+def _fact_names(c):
+    if "all" in c or "any" in c:
+        return [n for x in c.get("all", c.get("any", [])) for n in _fact_names(x)]
+    if "not" in c:
+        return _fact_names(c["not"])
+    return [c["fact"]]
+
+
 def check_against_text(text, cond):
     """Cheap sanity checks: every compiled number/string appears in the text, every quoted string is used."""
     problems = []
@@ -184,6 +228,11 @@ def check_against_text(text, cond):
     for n in nums:
         if n not in text_nums:
             problems.append(f"number {n} is not in the text")
+    from features import is_known_fact
+    for name in _fact_names(cond):
+        if not is_known_fact(name) and not name.startswith("undefined."):
+            problems.append(f'"{name}" is not a keyword of the table: use the exact keyword whose meaning matches, '
+                            f'or "undefined.<name>" only if the table has nothing with that meaning')
     q = quoted_strings(text)
     for s in strs:
         if s not in q and s not in text and s not in ENUM_VALUES:
@@ -213,7 +262,10 @@ async def _call_llm(client, user_msg, effort, model=None, prefer=0):
         raise RuntimeError("no LLM key configured")
     n = len(POOL)
     order = [POOL[(prefer + i) % n] for i in range(n)]
-    order = [e for e in order if e["cool_until"] <= time.monotonic()] or order
+    usable = [e for e in order if e["cool_until"] != float("inf")]
+    order = [e for e in usable if e["cool_until"] <= time.monotonic()] or usable
+    if not order:
+        raise RuntimeError("no usable LLM endpoint")
     last = None
     for e in order:
         body = {
@@ -248,6 +300,8 @@ async def _call_llm(client, user_msg, effort, model=None, prefer=0):
         last = RuntimeError(f"{e['model']}: HTTP {r.status_code} {r.text[:200]}")
         if r.status_code in (429, 500, 502, 503, 504):
             e["cool_until"] = time.monotonic() + (30 if r.status_code == 429 else 5)
+        elif r.status_code in (400, 401, 403, 404):  # model gone / bad key: never try this entry again
+            e["cool_until"] = float("inf")
     raise last or RuntimeError("all LLM endpoints failed")
 
 
@@ -356,6 +410,7 @@ async def _compile_texts(todo, log):
     deadline = start + COMPILE_DEADLINE
     soft = start + SOFT_DEADLINE
     async with httpx.AsyncClient(timeout=COMPILE_DEADLINE) as client:
+        await _discover_backup_models(client, log)
         careful = asyncio.create_task(_attempt(client, todo, LLM_EFFORT))
 
         async def hedged():

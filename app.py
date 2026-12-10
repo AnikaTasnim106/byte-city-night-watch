@@ -52,6 +52,33 @@ async def debug_compile(request: Request):
     return {"seconds": round(time.time() - t0, 2), "model": compiler.LLM_MODEL, "compiled": out, "logs": logs}
 
 
+@app.post("/debug/pool")
+async def debug_pool(request: Request):
+    """Ping every LLM endpoint once with a tiny request and report which ones work. Locked by DEBUG_TOKEN."""
+    import os
+    import httpx
+    import compiler
+    token = os.environ.get("DEBUG_TOKEN", "")
+    if not token or request.headers.get("x-debug-token") != token:
+        return JSONResponse({"error": "NOT_FOUND"}, status_code=404)
+    out = []
+    async with httpx.AsyncClient(timeout=15) as c:
+        await compiler._discover_backup_models(c, lambda m: out.append({"log": m}))
+        for e in compiler.POOL:
+            t0 = time.time()
+            try:
+                r = await c.post(e["base"].rstrip("/") + "/chat/completions",
+                                 headers={"Authorization": f"Bearer {e['key']}"},
+                                 json={"model": e["model"], "messages": [{"role": "user", "content": "Reply with {}"}]})
+                st = r.status_code
+                msg = "" if st == 200 else r.text[:150]
+            except Exception as ex:
+                st, msg = 0, repr(ex)[:150]
+            out.append({"model": e["model"], "base": e["base"][:40], "key": e["key"][:6] + "…", "status": st,
+                        "seconds": round(time.time() - t0, 2), "error": msg})
+    return out
+
+
 @app.post("/decide")
 async def decide(request: Request):
     raw = await request.body()
