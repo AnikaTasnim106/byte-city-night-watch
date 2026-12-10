@@ -292,12 +292,32 @@ def _extract_json(s):
         raise
 
 
+def _ordered_pool():
+    """PREFER (env, comma-separated model-name parts) moves matching entries to the front, in that order."""
+    pref = [p.strip() for p in os.environ.get("PREFER", "").split(",") if p.strip()]
+    if ONLY_MODEL:
+        return [e for e in POOL if ONLY_MODEL in e["model"]] or POOL
+    if not pref:
+        return POOL
+
+    def rank(e):
+        for i, p in enumerate(pref):
+            if p in e["model"]:
+                return i
+        return len(pref)
+    return sorted(POOL, key=rank)
+
+
+ONLY_MODEL = ""  # set only by the debug endpoint to test one model
+
+
 async def _call_llm(client, user_msg, effort, model=None, prefer=0):
     """Try pool entries (starting at `prefer`), skipping ones cooling down after a 429."""
     if not POOL:
         raise RuntimeError("no LLM key configured")
-    n = len(POOL)
-    order = [POOL[(prefer + i) % n] for i in range(n)]
+    pool = _ordered_pool()
+    n = len(pool)
+    order = [pool[(prefer + i) % n] for i in range(n)]
     usable = [e for e in order if e["cool_until"] != float("inf")]
     order = [e for e in usable if e["cool_until"] <= time.monotonic()] or usable
     if not order:
@@ -335,7 +355,7 @@ async def _call_llm(client, user_msg, effort, model=None, prefer=0):
                 continue
         last = RuntimeError(f"{e['model']}: HTTP {r.status_code} {r.text[:200]}")
         if r.status_code in (429, 500, 502, 503, 504):
-            e["cool_until"] = time.monotonic() + (30 if r.status_code == 429 else 5)
+            e["cool_until"] = time.monotonic() + 60  # quota or overloaded model: skip it for a minute
         elif r.status_code in (400, 401, 403, 404):  # model gone / bad key: never try this entry again
             e["cool_until"] = float("inf")
     raise last or RuntimeError("all LLM endpoints failed")

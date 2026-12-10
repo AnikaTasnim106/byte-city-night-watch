@@ -42,13 +42,17 @@ async def debug_compile(request: Request):
         return JSONResponse({"error": "NOT_FOUND"}, status_code=404)
     body = json.loads(await request.body())
     texts = body.get("texts", [])
+    compiler.ONLY_MODEL = body.get("only", "")
     if body.get("fresh"):
         for t in texts:
             compiler.CACHE.pop(t, None)
     logs = []
     t0 = time.time()
     rules = [{"id": f"T{i}", "priority": i, "enabled": True, "text": t} for i, t in enumerate(texts)]
-    out = await compiler.compile_ruleset({"rules": rules}, log=logs.append)
+    try:
+        out = await compiler.compile_ruleset({"rules": rules}, log=logs.append)
+    finally:
+        compiler.ONLY_MODEL = ""
     return {"seconds": round(time.time() - t0, 2), "model": compiler.LLM_MODEL, "compiled": out, "logs": logs}
 
 

@@ -1,4 +1,4 @@
-"""Compile the test cases on the deployed server: python tests/remote_compile.py <base_url> <token> [cases.json]"""
+"""Compile the test cases on the deployed server: python tests/remote_compile.py <base_url> <token> [cases.json] [only-model]"""
 import json, os, sys, time
 import httpx
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -35,7 +35,7 @@ ok = 0
 for i in range(0, len(cases), 4):
     chunk = cases[i:i + 4]
     r = httpx.post(base + "/debug/compile", headers={"x-debug-token": token},
-                   json={"texts": [c["text"] for c in chunk], "fresh": True}, timeout=60)
+                   json={"texts": [c["text"] for c in chunk], "fresh": True, "only": sys.argv[4] if len(sys.argv) > 4 else ""}, timeout=60)
     d = r.json()
     print(f"chunk {i // 4}: {d.get('seconds')}s model={d.get('model')}")
     for l in d.get("logs", []):
