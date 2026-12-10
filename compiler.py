@@ -24,7 +24,8 @@ LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 # Reasoning effort for the "careful" call; a second fast call runs in parallel as a fallback.
 LLM_EFFORT = os.environ.get("LLM_EFFORT", "low")
 LLM_FAST_EFFORT = os.environ.get("LLM_FAST_EFFORT", "none")
-LLM_FAST_MODEL = os.environ.get("LLM_FAST_MODEL", LLM_MODEL)  # e.g. a flash-lite model: separate rate limit
+LLM_FAST_MODEL = os.environ.get("LLM_FAST_MODEL", LLM_MODEL)
+HEDGE_DELAY = float(os.environ.get("HEDGE_DELAY", "3.0"))  # start the backup request after this many seconds  # e.g. a flash-lite model: separate rate limit
 COMPILE_DEADLINE = float(os.environ.get("COMPILE_DEADLINE", "12.5"))  # total budget (background after ACK)
 SOFT_DEADLINE = float(os.environ.get("SOFT_DEADLINE", "5.0"))  # prefer a clean fast answer after this
 
@@ -284,8 +285,19 @@ async def _compile_texts(todo, log):
     soft = start + SOFT_DEADLINE
     async with httpx.AsyncClient(timeout=COMPILE_DEADLINE) as client:
         careful = asyncio.create_task(_attempt(client, todo, LLM_EFFORT))
-        fast = asyncio.create_task(_attempt(client, todo, LLM_FAST_EFFORT, model=LLM_FAST_MODEL)) \
-            if (LLM_FAST_EFFORT, LLM_FAST_MODEL) != (LLM_EFFORT, LLM_MODEL) else None
+
+        async def hedged():
+            # second request only if the first is slow or failed: saves rate-limit quota
+            try:
+                await asyncio.wait_for(asyncio.shield(careful), HEDGE_DELAY)
+                res = careful.result()
+                if len(res[0]) == len(todo) and not res[1]:
+                    return None
+            except Exception:
+                pass
+            return await _attempt(client, todo, LLM_FAST_EFFORT, model=LLM_FAST_MODEL)
+
+        fast = asyncio.create_task(hedged())
 
         async def take(task, until):
             if task is None:
