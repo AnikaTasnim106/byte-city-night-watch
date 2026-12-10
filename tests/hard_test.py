@@ -105,7 +105,7 @@ async def main():
         await n.post(n.start)
         st, b = await n.post(n.tr(1, 100))
         ok("strictest wins + freeze", b["decision"] == "DECLINE" and b["matched_rules"] == ["A", "B", "C", "D"]
-           and b["reason_codes"] == ["MULE_ACTIVITY", "CARD_TESTING"] and b["actions"] == [{"type": "FREEZE", "account_id": "A-1"}]
+           and b["reason_codes"] == ["CARD_TESTING", "MULE_ACTIVITY"] and b["actions"] == [{"type": "FREEZE", "account_id": "A-1"}]
            and b["balance_after"] == 100000, b)
         st, b = await n.post(n.tr(2, 100))
         ok("frozen -> ACCOUNT_FROZEN, no rules", b == {"decision": "DECLINE", "reason_codes": ["ACCOUNT_FROZEN"], "matched_rules": [],

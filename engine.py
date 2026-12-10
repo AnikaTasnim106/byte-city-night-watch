@@ -13,7 +13,7 @@ import compiler
 COMBINE = os.environ.get("COMBINE", "severity")
 # reason_codes: "all" = reasons of all matched rules in order (dedup, NONE dropped);
 # "decision" = only reasons of matched rules whose decision equals the final decision.
-REASONS_MODE = os.environ.get("REASONS_MODE", "all")
+REASONS_MODE = os.environ.get("REASONS_MODE", "decision")
 
 ACK_WAIT = float(os.environ.get("ACK_WAIT", "6.8"))
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}

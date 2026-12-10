@@ -191,7 +191,9 @@ def _window(s):
 
 
 def _incl(s):
-    return bool(re.search(r"including this one|this one included|counting this one|including this", s))
+    if re.search(r"not counting this|excluding this|without this one|this one excluded|not including this", s):
+        return False
+    return bool(re.search(r"including this one|this one included|counting this one|including this|this one counts", s))
 
 
 def _fact(s):
@@ -204,7 +206,7 @@ def _fact(s):
         if "method" in s or " by " in s or " done " in s or "how" in s:
             return "f.last_reset_method"
         return "f.mins_since_reset"
-    if "device" in s and ("change" in s or "moved" in s or "switched" in s):
+    if "device" in s and ("change" in s or "moved" in s or "switched" in s or "changed devices" in s):
         if "new device" in s and "minutes" not in s:
             return "f.new_device"
         return "f.mins_since_device_change"
