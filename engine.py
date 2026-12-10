@@ -15,7 +15,7 @@ COMBINE = os.environ.get("COMBINE", "severity")
 # "decision" = only reasons of matched rules whose decision equals the final decision.
 REASONS_MODE = os.environ.get("REASONS_MODE", "decision")
 
-ACK_WAIT = float(os.environ.get("ACK_WAIT", "6.8"))
+ACK_WAIT = float(os.environ.get("ACK_WAIT", "6.8")); UPGRADE_DELAYS = [float(x) for x in os.environ.get("UPGRADE_DELAYS", "15,30,60,120").split(",")]
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 
 
@@ -208,7 +208,7 @@ class Night:
         except Exception as e:
             log(f"[{self.id}] COMPILATION FAILED: {e!r}")
             return False
-        self.ruleset = {"default": ruleset["default"], "rules": compiled, "facts": graded_fact_names(compiled)}
+        self.ruleset = {"default": ruleset["default"], "rules": compiled, "facts": graded_fact_names(compiled)}; self._schedule_upgrade(ruleset)
         return True
 
     def verdict(self, ev):
@@ -307,3 +307,24 @@ class Night:
             expl += f"; facts: {fact_txt}."
         return {"decision": decision, "reason_codes": reasons, "matched_rules": matched_ids, "actions": actions,
                 "balance_after": self.avail[acc], "facts": facts, "explanation": expl}
+
+    # ---------- late upgrade: rules compiled by the fallback parser get the LLM's answer when quota returns ----------
+    def _schedule_upgrade(self, ruleset):
+        self._rules_token = token = object()
+        if any(r["text"] not in compiler.CACHE for r in ruleset.get("rules", []) or []):
+            asyncio.ensure_future(self._upgrade(ruleset, token))
+
+    async def _upgrade(self, ruleset, token):
+        for delay in UPGRADE_DELAYS:
+            await asyncio.sleep(delay)
+            if getattr(self, "_rules_token", None) is not token:
+                return  # a newer ruleset is live
+            try:
+                compiled = await compiler.compile_ruleset(ruleset, log=lambda m: log(f"[{self.id}] upgrade: {m}"))
+            except Exception as e:
+                log(f"[{self.id}] upgrade failed: {e!r}")
+                continue
+            if all(r["text"] in compiler.CACHE for r in ruleset.get("rules", [])) and self._rules_token is token:
+                self.ruleset = {"default": ruleset["default"], "rules": compiled, "facts": graded_fact_names(compiled)}
+                log(f"[{self.id}] rules upgraded from fallback to LLM")
+                return
