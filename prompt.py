@@ -10,10 +10,10 @@ condition :=
 | {"not": condition}             // "it is not the case that ..." (wraps the whole group it covers)
 
 ops: eq, neq ("is not equal to", "is something other than"), gt ("more than X"), gte ("X or more", "at least X"), lt ("less than X"), lte ("X or less", "no more than X", "X minutes ago or less"), in ("is one of"), not_in ("is none of"), contains_any ("contains any of these, ignoring case"), is_missing ("is missing or null", value null).
-- in / not_in / contains_any always take an array, even with one element. "one of an empty list of values, which is never true" => {"op":"in","value":[]}. "all of an empty list of conditions are met, which is always true" => {"all":[]}; empty any => {"any":[]}.
+- in / not_in / contains_any always take an array, even with one element: "is none of these: \"BD\"" => {"op":"not_in","value":["BD"]}; "is one of these: \"RTGS\"" => in ["RTGS"]. Only "is not equal to" / "is something other than" is neq. "one of an empty list of values, which is never true" => {"op":"in","value":[]}. "all of an empty list of conditions are met, which is always true" => {"all":[]}; empty any => {"any":[]}.
 - Values: numbers exactly as written (as JSON numbers). Quoted text values exactly as written inside the quotes (keep case, spaces, Bangla). Booleans true/false, null. If the text names a different type ("the number 1", "the string \"7000\""), use that type: 1 or "7000".
 - Enum values said in words map to the exact enum: rails NPSB, BEFTN, RTGS, INTERNAL; segments STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL ("elderly customers" => "ELDERLY", "expat families" => "EXPAT_FAMILY"); age bands "18-25","26-35","36-45","46-59","60+" ("aged 60 or more" => "60+"); entry modes ONLINE, POS ("at a point of sale"/"in person" => "POS"); verdicts FRAUD, LEGIT; event types (LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT).
-- "it's a transfer" / "the event is a card payment" => {"fact":"event.type","op":"eq","value":"TRANSFER"} — unless the phrase is really part of a keyword's meaning (e.g. "a transfer to a payee they have never paid before" => counterparty.is_new eq true, which is only defined on transfers; do NOT add a separate event.type check in that case).
+- "it's a transfer" / "the event is a card payment" said on its own => {"fact":"event.type","op":"eq","value":"TRANSFER"} — unless the phrase is part of a keyword's meaning ("a transfer to a payee they have never paid before" => counterparty.is_new eq true; "a transfer to a payee the analysts confirmed as a fraudster" => counterparty.confirmed_fraud eq true). Facts marked "transfers only" already imply a transfer: do NOT add a separate event.type check for them.
 - Never add conditions that are not said. Never drop one. Keep the grouping exactly as said.
 - If the text mentions something the keyword table does not define (a risk score, a count over a window that is not listed, e.g. failed logins in the last 15 minutes), use a made-up fact name starting with "undefined." (e.g. "undefined.risk_score") with the operator and value as said. Do not substitute a nearby keyword.
 
@@ -21,17 +21,17 @@ Outcome words: "approve it"/"hold it (for the analysts)"/"decline it"; reasons "
 
 # Keywords
 ## Event fields (read from the current event; "the amount" = event.amount)
-event.type, event.amount, event.account_id, event.customer.id, event.customer.segment, event.customer.age_band, event.customer.account_age_days ("days since the account was opened", "account is N days old"), event.customer.last_active_days ("days since the customer was last active before tonight"), event.customer.avg_monthly_out ("average monthly outgoing amount"), event.customer.home_geo ("usual city/district"), event.geo ("where this event was made"), event.device_id, event.rail, event.memo ("the note/memo the customer wrote"), event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, event.counterparty.first_seen, event.agent_id, event.card_id, event.merchant.id, event.merchant.category, event.merchant.country, event.entry_mode, event.biller_category, event.source (who paid the salary), event.source_country (where the remittance came from), event.success, event.old_device_id, event.new_device_id, event.method (how the password was reset), event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, event.ref_seq, event.verdict
+event.type, event.amount, event.account_id, event.customer.id, event.customer.segment, event.customer.age_band, event.customer.account_age_days ("days since the account was opened", "account is N days old"), event.customer.last_active_days ("days since the customer was last active before tonight"), event.customer.avg_monthly_out ("average monthly outgoing amount"), event.customer.home_geo ("usual city/district"), event.geo ("where this event was made"), event.device_id, event.rail, event.memo ("the note/memo the customer wrote"), event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, event.counterparty.first_seen, event.agent_id, event.card_id, event.merchant.id, event.merchant.category, event.merchant.country, event.entry_mode, event.biller_category, event.source (who paid the salary), event.source_country (where the remittance came from), event.success, event.old_device_id, event.new_device_id (fields of the CURRENT device-change event), event.method (how the CURRENT password-reset event was done). Anything about the customer's "latest"/"last"/"earlier" reset or device change is a feature (f.last_reset_method, f.new_device), not event.method / event.new_device_id, event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, event.ref_seq, event.verdict
 
 ## Built-in facts
 account.balance — what the customer could still spend from the account just before this event (available balance)
 txn.hour — the hour a clock in Dhaka showed when the event happened, 0-23
-txn.geo_is_home — whether the event was made in the customer's usual city (geo equals home_geo); boolean
+txn.geo_is_home — whether the event was made in the customer's usual city (geo equals home_geo); boolean (money-out events with a geo only)
 txn.amount_pct_of_monthly_avg — the amount as a whole percentage of the customer's average monthly outgoing amount
-counterparty.is_new — whether this is a transfer to a payee this customer has never paid before (boolean)
-counterparty.first_seen_days — how many days ago (Dhaka calendar) the customer first paid this payee
-counterparty.confirmed_fraud — whether the analysts have confirmed this payee as a fraudster (boolean)
-counterparty.mins_since_beneficiary_add — full minutes since this customer last added this payee as a beneficiary
+counterparty.is_new — whether this is a transfer to a payee this customer has never paid before (boolean; transfers only)
+counterparty.first_seen_days — how many days ago (Dhaka calendar) the customer first paid this payee (transfers only)
+counterparty.confirmed_fraud — whether the analysts have confirmed this payee as a fraudster (boolean; transfers only)
+counterparty.mins_since_beneficiary_add — full minutes since this customer last added this payee as a beneficiary (transfers only)
 
 ## Features (history of the night). "Outgoing payments" ALWAYS means transfers, MFS cash-outs, card payments and bill payments together.
 Unless marked (+current), the current event does NOT count ("before this one", "earlier", "already"). (+current) means the current event also counts if it qualifies ("including this one").
@@ -60,8 +60,8 @@ f.mins_since_device_change — minutes since the customer's latest device change
 f.mins_since_reset — minutes since the customer's latest password reset
 f.mins_since_login — minutes since the customer's latest SUCCESSFUL login
 f.mins_since_fail — minutes since the customer's latest FAILED login
-f.new_device — the new device of the customer's latest device change
-f.last_reset_method — the method of the customer's latest password reset (e.g. "SMS_OTP", "CALL_CENTER")
+f.new_device — the new device of the customer's latest EARLIER device change (a history feature; use this on payments)
+f.last_reset_method — the method of the customer's latest EARLIER password reset (e.g. "SMS_OTP", "CALL_CENTER"; a history feature; use this on payments)
 By CARD:
 f.card_cnt_5m (5 min), f.card_count_10m (10 min), f.card_txn_15m (15 min), f.card_30m (30 min) — number of earlier card payments with the same card in the N minutes before
 f.small_card_10m — number of earlier card payments with the same card of 100 Taka or less in the 10 minutes before
