@@ -25,7 +25,31 @@ LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 LLM_EFFORT = os.environ.get("LLM_EFFORT", "low")
 LLM_FAST_EFFORT = os.environ.get("LLM_FAST_EFFORT", "none")
 LLM_FAST_MODEL = os.environ.get("LLM_FAST_MODEL", LLM_MODEL)
-HEDGE_DELAY = float(os.environ.get("HEDGE_DELAY", "3.0"))  # start the backup request after this many seconds  # e.g. a flash-lite model: separate rate limit
+HEDGE_DELAY = float(os.environ.get("HEDGE_DELAY", "3.0"))  # start the backup request after this many seconds
+
+
+def _build_pool():
+    """Every (endpoint, key, model) we may use, best first. Free-tier limits are per key and per model,
+    so several keys/models multiply the quota. On 429 an entry cools down and the next one is used."""
+    pool = []
+    keys = [k.strip() for k in LLM_API_KEY.split(",") if k.strip()]
+    models = [m.strip() for m in os.environ.get("LLM_MODELS", f"{LLM_MODEL},gemini-2.5-flash-lite").split(",")
+              if m.strip()]
+    for m in dict.fromkeys(models):
+        for k in keys:
+            pool.append({"base": LLM_BASE_URL, "key": k, "model": m})
+    b_keys = [k.strip() for k in os.environ.get("BACKUP_API_KEY", "").split(",") if k.strip()]
+    b_base = os.environ.get("BACKUP_BASE_URL", "https://api.groq.com/openai/v1")
+    for m in [x.strip() for x in os.environ.get("BACKUP_MODELS", "openai/gpt-oss-120b,llama-3.3-70b-versatile").split(",") if x.strip()]:
+        for k in b_keys:
+            pool.append({"base": b_base, "key": k, "model": m})
+    for e in pool:
+        e["cool_until"] = 0.0
+        e["no_effort"] = False
+    return pool
+
+
+POOL = _build_pool()
 COMPILE_DEADLINE = float(os.environ.get("COMPILE_DEADLINE", "12.5"))  # total budget (background after ACK)
 SOFT_DEADLINE = float(os.environ.get("SOFT_DEADLINE", "5.0"))  # prefer a clean fast answer after this
 
@@ -171,29 +195,48 @@ def _extract_json(s):
         raise
 
 
-async def _call_llm(client, user_msg, effort, model=None):
-    body = {
-        "model": model or LLM_MODEL,
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_msg}],
-        "temperature": 0,
-    }
-    if effort:
-        body["reasoning_effort"] = effort
-    for attempt in range(4):
-        r = await client.post(
-            LLM_BASE_URL.rstrip("/") + "/chat/completions",
-            headers={"Authorization": f"Bearer {LLM_API_KEY}"},
-            json=body,
-        )
-        if r.status_code in (429, 500, 503) and attempt < 3:
-            await asyncio.sleep(0.7)
+async def _call_llm(client, user_msg, effort, model=None, prefer=0):
+    """Try pool entries (starting at `prefer`), skipping ones cooling down after a 429."""
+    if not POOL:
+        raise RuntimeError("no LLM key configured")
+    n = len(POOL)
+    order = [POOL[(prefer + i) % n] for i in range(n)]
+    order = [e for e in order if e["cool_until"] <= time.monotonic()] or order
+    last = None
+    for e in order:
+        body = {
+            "model": e["model"],
+            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_msg}],
+            "temperature": 0,
+        }
+        if effort and not e["no_effort"]:
+            body["reasoning_effort"] = effort
+        r = None
+        for _ in range(2):
+            try:
+                r = await client.post(e["base"].rstrip("/") + "/chat/completions",
+                                      headers={"Authorization": f"Bearer {e['key']}"}, json=body)
+            except httpx.HTTPError as ex:
+                last, r = ex, None
+                e["cool_until"] = time.monotonic() + 5
+                break
+            if r.status_code == 400 and "reasoning_effort" in body:  # model without reasoning control
+                body.pop("reasoning_effort")
+                e["no_effort"] = True
+                continue
+            break
+        if r is None:
             continue
-        if r.status_code == 400 and "reasoning_effort" in body:  # model without reasoning control
-            body.pop("reasoning_effort")
-            continue
-        break
-    r.raise_for_status()
-    return _extract_json(r.json()["choices"][0]["message"]["content"])
+        if r.status_code == 200:
+            try:
+                return _extract_json(r.json()["choices"][0]["message"]["content"])
+            except Exception as ex:
+                last = ex
+                continue
+        last = RuntimeError(f"{e['model']}: HTTP {r.status_code} {r.text[:200]}")
+        if r.status_code in (429, 500, 502, 503, 504):
+            e["cool_until"] = time.monotonic() + (30 if r.status_code == 429 else 5)
+    raise last or RuntimeError("all LLM endpoints failed")
 
 
 def _user_msg(rules):
@@ -219,11 +262,11 @@ def _finish(rule, raw):
     return compiled, check_against_text(rule["text"], when)
 
 
-async def _attempt(client, rules, effort, feedback=None, model=None):
+async def _attempt(client, rules, effort, feedback=None, model=None, prefer=0):
     msg = _user_msg(rules)
     if feedback:
         msg += "\n\nYour previous answer had problems, fix them:\n" + feedback
-    data = await _call_llm(client, msg, effort, model)
+    data = await _call_llm(client, msg, effort, model, prefer)
     items = data.get("rules", data if isinstance(data, list) else [])
     by_id = {str(x.get("id")): x for x in items if isinstance(x, dict)}
     results, problems = {}, []
@@ -246,7 +289,7 @@ async def compile_ruleset(ruleset, log=print):
     """Returns list of compiled rules (sorted by priority, id) or raises on total failure."""
     rules = ruleset.get("rules", []) or []
     todo = [r for r in rules if r["text"] not in CACHE]
-    if todo and LLM_API_KEY:
+    if todo and POOL:
         try:
             await _compile_texts(todo, log)
         except Exception as e:
@@ -295,7 +338,7 @@ async def _compile_texts(todo, log):
                     return None
             except Exception:
                 pass
-            return await _attempt(client, todo, LLM_FAST_EFFORT, model=LLM_FAST_MODEL)
+            return await _attempt(client, todo, LLM_FAST_EFFORT, prefer=1)
 
         fast = asyncio.create_task(hedged())
 
@@ -333,7 +376,7 @@ async def _compile_texts(todo, log):
                     if deadline - time.monotonic() > 2.0:
                         fb = "\n".join(best[1]) if best else "Answer with valid JSON for every rule id."
                         try:
-                            fix = await asyncio.wait_for(_attempt(client, todo, LLM_FAST_EFFORT, fb, LLM_FAST_MODEL),
+                            fix = await asyncio.wait_for(_attempt(client, todo, LLM_FAST_EFFORT, fb, prefer=1),
                                                          deadline - time.monotonic())
                             if best is None or (len(fix[0]) >= len(best[0]) and len(fix[1]) < len(best[1])):
                                 best = fix

@@ -33,8 +33,15 @@ python tests/compile_test.py
 ```
 Must run with **one worker**: all state is in memory.
 
-Environment variables: `LLM_API_KEY` (required), `LLM_MODEL` (default `gemini-2.5-flash`), `LLM_BASE_URL`
-(default Gemini's OpenAI-compatible endpoint), `LLM_EFFORT` / `LLM_FAST_EFFORT`, `COMBINE`, `REASONS_MODE`.
+Environment variables:
+- `LLM_API_KEY`: one or more Gemini keys, comma-separated (free-tier limits are per key and per model)
+- `LLM_MODELS`: models to rotate through (default `gemini-2.5-flash,gemini-2.5-flash-lite`)
+- `BACKUP_API_KEY`: optional Groq key(s); `BACKUP_MODELS` (default `openai/gpt-oss-120b,llama-3.3-70b-versatile`)
+- `COMBINE`, `REASONS_MODE`: how several matched rules combine (default: strictest decision wins)
+- `DEBUG_TOKEN`: enables `POST /debug/compile` for testing the compiler; unset = endpoint off
+
+When an LLM endpoint answers 429 it cools down for 30 s and the next key/model/provider is used.
+If none answers, a deterministic parser (`fallback.py`) compiles the rule so the night never runs without rules.
 
 ## AI assistants used
 - Claude (Anthropic) — coding assistant while building.
