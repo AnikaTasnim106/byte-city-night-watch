@@ -378,7 +378,7 @@ def _user_msg(rules):
 
 def _finish(rule, raw):
     """Merge LLM output with the deterministic outcome; returns (compiled, problems)."""
-    when = normalize_cond(raw.get("when", {"all": []}))
+    when = _window_guard(normalize_cond(raw.get("when", {"all": []})), rule["text"])
     oc = parse_outcome(rule["text"])
     dec = oc.get("decision", raw.get("decision"))
     reason = oc.get("reason", raw.get("reason"))
@@ -620,3 +620,19 @@ def feature_candidates(name, loose=False):
     if not loose and (not fam and not key):
         return []
     return sorted(out)
+
+
+def _window_guard(cond, text):
+    """A windowed feature whose window ("N minutes") the text never says is a wrong keyword: the desk says
+    every number in digits, so a rule about a window the table lacks reads a missing fact (Rule Language §1.6)."""
+    if "all" in cond or "any" in cond:
+        k = "all" if "all" in cond else "any"
+        return {k: [_window_guard(x, text) for x in cond[k]]}
+    if "not" in cond:
+        return {"not": _window_guard(cond["not"], text)}
+    spec = FEATURES.get(cond.get("fact"))
+    if spec and spec["window"]:
+        w = spec["window"]
+        if not re.search(r"(?<!\d)" + str(w) + r"(?:\s*|-)min", strip_quotes(text).lower()):
+            return {**cond, "fact": f"undefined.window_{w}_not_said"}
+    return cond
