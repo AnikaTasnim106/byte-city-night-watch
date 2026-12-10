@@ -77,6 +77,7 @@ ALIASES = {
     "f.cashouts_60m_customer": "f.cash_count_60m",
 }
 
+INFLIGHT = {}  # text -> asyncio.Event while some night is compiling it
 CACHE = {}  # text -> compiled {"when","decision","reason","freeze","stop"}
 _load_path = os.path.join(os.path.dirname(__file__), "compiled_cache.json")
 if os.path.exists(_load_path):
@@ -289,11 +290,28 @@ async def compile_ruleset(ruleset, log=print):
     """Returns list of compiled rules (sorted by priority, id) or raises on total failure."""
     rules = ruleset.get("rules", []) or []
     todo = [r for r in rules if r["text"] not in CACHE]
-    if todo and POOL:
-        try:
-            await _compile_texts(todo, log)
-        except Exception as e:
-            log(f"LLM compile error: {e!r}")
+    # texts another night is compiling right now: wait for that instead of spending quota twice
+    waits = [INFLIGHT[r["text"]] for r in todo if r["text"] in INFLIGHT]
+    mine = [r for r in todo if r["text"] not in INFLIGHT]
+    mine = list({r["text"]: r for r in mine}.values())  # same text twice in one ruleset
+    events = {}
+    for r in mine:
+        events[r["text"]] = INFLIGHT[r["text"]] = asyncio.Event()
+    try:
+        jobs = []
+        if mine and POOL:
+            jobs.append(_compile_texts(mine, log))
+        if waits:
+            jobs.append(asyncio.wait_for(asyncio.gather(*[w.wait() for w in waits]), COMPILE_DEADLINE + 1))
+        if jobs:
+            res = await asyncio.gather(*jobs, return_exceptions=True)
+            for x in res:
+                if isinstance(x, Exception):
+                    log(f"LLM compile error: {x!r}")
+    finally:
+        for t, ev in events.items():
+            ev.set()
+            INFLIGHT.pop(t, None)
     compiled = []
     for r in rules:
         c = CACHE.get(r["text"])

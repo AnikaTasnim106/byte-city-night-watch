@@ -19,9 +19,31 @@ ACK_WAIT = float(os.environ.get("ACK_WAIT", "6.8"))
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 
 
+SUB_FIELDS = {
+    "customer": ["id", "segment", "age_band", "account_age_days", "last_active_days", "avg_monthly_out", "home_geo"],
+    "counterparty": ["account_id", "bank", "name", "first_seen"],
+    "merchant": ["id", "category", "country"],
+    "beneficiary": ["account_id", "bank", "name"],
+}
+
+
 def canon(ev):
-    e = dict(ev)
-    e.pop("received_at", None)
+    """The event's identity for duplicate detection: only fields the problem statement lists
+    (unlisted fields "may appear on any event. Ignore them."); received_at is delivery metadata."""
+    from validate import TYPE_FIELDS
+    keys = ["session_id", "seq", "type", "ts"] + list(TYPE_FIELDS.get(ev.get("type"), {}))
+    if ev.get("type") in ("TRANSFER", "MFS_CASHOUT"):
+        keys.append("memo")
+    e = {}
+    for k in keys:
+        if k not in ev:
+            continue
+        v = ev[k]
+        if k in SUB_FIELDS and isinstance(v, dict):
+            v = {sk: v[sk] for sk in SUB_FIELDS[k] if sk in v}
+        e[k] = v
+    if e.get("memo") is None:
+        e.pop("memo", None)
     return json.dumps(e, sort_keys=True, ensure_ascii=False)
 
 

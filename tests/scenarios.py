@@ -85,6 +85,8 @@ async def main():
         check("transfer approve", b["decision"] == "APPROVE" and b["balance_after"] == 99000, b)
         st2, b2 = await post(c, tr(sid, 2, 1, 1000))
         check("duplicate same", (st2, b2) == (st, b))
+        e = tr(sid, 2, 1, 1000); e["retry"] = 3; e["received_at"] = ts(2); e["customer"] = dict(CUST, extra="x")
+        check("duplicate with unlisted fields = same", await post(c, e) == (st, b))
         st3, b3 = await post(c, tr(sid, 2, 1, 2000))
         check("payload mismatch", st3 == 409 and b3 == {"error": "PAYLOAD_MISMATCH"}, b3)
 

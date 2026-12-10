@@ -110,6 +110,24 @@ async def janitor():
             NIGHTS.pop(sid, None)
 
 
+async def keep_awake():
+    """Render's free plan sleeps after 15 idle minutes; a wake-up takes ~1 minute, longer than the 8 s limit.
+    Pinging our own public URL every 10 minutes counts as traffic and keeps the instance awake."""
+    import os
+    import httpx
+    url = os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("SELF_URL")
+    if not url:
+        return
+    while True:
+        await asyncio.sleep(600)
+        try:
+            async with httpx.AsyncClient(timeout=20) as c:
+                await c.get(url.rstrip("/") + "/health")
+        except Exception as e:
+            log(f"keep-awake ping failed: {e!r}")
+
+
 @app.on_event("startup")
 async def startup():
     asyncio.create_task(janitor())
+    asyncio.create_task(keep_awake())

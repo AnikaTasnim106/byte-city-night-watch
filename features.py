@@ -144,9 +144,23 @@ BUILTINS = {
 }
 
 
+# Event fields the keyword table defines (Rule Language §2). Anything else is "missing".
+EVENT_KEYWORDS = {
+    "event.type", "event.amount", "event.account_id", "event.customer.id", "event.customer.segment",
+    "event.customer.age_band", "event.customer.account_age_days", "event.customer.last_active_days",
+    "event.customer.avg_monthly_out", "event.customer.home_geo", "event.geo", "event.device_id", "event.rail",
+    "event.memo", "event.counterparty.account_id", "event.counterparty.bank", "event.counterparty.name",
+    "event.counterparty.first_seen", "event.agent_id", "event.card_id", "event.merchant.id",
+    "event.merchant.category", "event.merchant.country", "event.entry_mode", "event.biller_category",
+    "event.source", "event.source_country", "event.success", "event.old_device_id", "event.new_device_id",
+    "event.method", "event.beneficiary.account_id", "event.beneficiary.bank", "event.beneficiary.name",
+    "event.ref_seq", "event.verdict",
+}
+
+
 def is_known_fact(name):
     """Names the keyword table defines (event.* paths, built-ins, features)."""
-    return name.startswith("event.") or name in BUILTINS or name in FEATURES
+    return name in EVENT_KEYWORDS or name in BUILTINS or name in FEATURES
 
 
 def compute_feature(name, ev, t, history):
@@ -258,10 +272,10 @@ def compute_builtin(name, ev, t, ctx):
 def get_fact(name, ev, t, ctx, cache):
     if name in cache:
         return cache[name]
-    if name.startswith("event."):
+    if name in EVENT_KEYWORDS:
         v = get_path(ev, name[len("event."):])
         if isinstance(v, (list, dict)):
-            v = v if isinstance(v, dict) else MISSING  # arrays can't be addressed
+            v = MISSING  # a block is not a value; arrays can't be addressed
     elif name in BUILTINS:
         v = compute_builtin(name, ev, t, ctx)
     elif name in FEATURES:
