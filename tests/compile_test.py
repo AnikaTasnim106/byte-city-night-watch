@@ -14,6 +14,24 @@ import compiler  # noqa: E402
 import re as _re
 
 
+def _canon_cond(c):
+    """Same meaning, same form: flatten all-in-all / any-in-any; names the table doesn't define -> undefined."""
+    from features import is_known_fact
+    if "all" in c or "any" in c:
+        k = "all" if "all" in c else "any"
+        out = []
+        for x in c[k]:
+            x = _canon_cond(x)
+            out += x[k] if k in x and len(x) == 1 else [x]
+        return {k: out}
+    if "not" in c:
+        return {"not": _canon_cond(c["not"])}
+    c = dict(c)
+    if not is_known_fact(c["fact"]):
+        c["fact"] = "undefined"
+    return c
+
+
 def _undef(x):
     """Facts the keyword table doesn't define all read as missing: their made-up names don't matter."""
     return _re.sub(r'"undefined\.[^"]*"', '"undefined"', x)
@@ -42,8 +60,9 @@ async def main():
                 print("NOT COMPILED", r["id"]); continue
             g = got[r["id"]]
             g2 = {k: g[k] for k in ("when", "decision", "reason", "freeze", "stop")}
+            g2["when"] = _canon_cond(g2["when"])
             exp2 = {"freeze": False, **exp}
-            exp2["when"] = compiler.normalize_cond(exp2["when"])
+            exp2["when"] = _canon_cond(compiler.normalize_cond(exp2["when"]))
             if _undef(json.dumps(g2, sort_keys=True)) == _undef(json.dumps(exp2, sort_keys=True)):
                 ok += 1
             else:

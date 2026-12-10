@@ -144,6 +144,9 @@ def normalize_cond(c):
     if "fact" in c:
         fact = str(c["fact"]).strip()
         fact = ALIASES.get(fact, fact)
+        from features import EVENT_KEYWORDS, is_known_fact
+        if not is_known_fact(fact) and "event." + fact in EVENT_KEYWORDS:
+            fact = "event." + fact  # e.g. "counterparty.first_seen" is the event field, not a built-in
         op = c.get("op")
         if op not in OPS:
             raise ValueError(f"bad op {op}")
